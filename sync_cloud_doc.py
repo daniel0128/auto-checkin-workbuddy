@@ -24,6 +24,10 @@ import time
 
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 TEMPLATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cloud_checkin.py")
+PROMPT_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "prompts", "cloud_task_prompt.md"
+)
+LENGTH_HINT_DRIFT = 0.10
 
 
 def load_config():
@@ -124,6 +128,35 @@ def render(token, uid, domain):
     return script
 
 
+def check_length_hint(payload_length):
+    """Warn when the base64 length stated in the task prompt drifts from reality.
+
+    The cloud agent has no separator to tell where the blob ends, so it relies
+    on the length stated in step 2 of prompts/cloud_task_prompt.md. A stale
+    hint risks silent truncation, so flag anything off by more than 10%.
+    Returns a list of warning strings, empty when everything is consistent.
+    """
+    try:
+        with open(PROMPT_PATH, "r", encoding="utf-8") as handle:
+            prompt = handle.read()
+    except OSError:
+        return []
+    match = re.search(r"长度(?:约|大约)?\s*(\d+)\s*字符", prompt)
+    if match is None:
+        return []
+    stated = int(match.group(1))
+    if stated <= 0:
+        return []
+    drift = abs(payload_length - stated) / stated
+    if drift <= LENGTH_HINT_DRIFT:
+        return []
+    return [
+        "cloud_task_prompt.md states the base64 is about %d chars but it is now %d "
+        "(%.0f%% off); update the length hint in step 2 or the cloud agent may "
+        "truncate the blob" % (stated, payload_length, drift * 100)
+    ]
+
+
 def main():
     with open(AUTH_PATH, "r", encoding="utf-8") as handle:
         cred = json.load(handle)
@@ -134,6 +167,14 @@ def main():
 
     old_script = read_doc_script()
     force = "--force" in sys.argv
+
+    # Render before the staleness check so a drifted length hint is reported even
+    # when publishing is skipped.
+    updated = render(token, uid, domain)
+    payload = base64.b64encode(updated.encode("utf-8")).decode("ascii")
+    warnings = check_length_hint(len(payload))
+    for line in warnings:
+        print("WARNING: " + line, file=sys.stderr)
 
     if old_script is not None and not force:
         match = re.search(r'^TOKEN = "([^"]+)"$', old_script, flags=re.MULTILINE)
@@ -147,11 +188,10 @@ def main():
                 "local_exp": fmt(new_exp),
                 "cloud_exp": fmt(old_exp),
                 "hint": "re-login WorkBuddy and confirm the plaintext credential file was refreshed",
+                "warnings": warnings,
             }, ensure_ascii=False))
             sys.exit(1)
 
-    updated = render(token, uid, domain)
-    payload = base64.b64encode(updated.encode("utf-8")).decode("ascii")
     call_cli("smartcanvas.overwrite_page", {"file_id": DOC_ID, "content": payload})
 
     verified = read_doc_script() == updated
@@ -161,6 +201,7 @@ def main():
         "days_left": int((new_exp - time.time()) / 86400),
         "new_exp": fmt(new_exp),
         "verified": verified,
+        "warnings": warnings,
     }, ensure_ascii=False))
     sys.exit(0 if verified else 2)
 
