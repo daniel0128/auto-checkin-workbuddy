@@ -57,43 +57,23 @@
 
 ## 部署流程
 
+两张图按「谁来做」分成左右两列：**左列是用户要动手的（橙色），右列是 Agent 自己完成的（蓝色）**，灰色是定时任务自动执行，不需要任何人参与。
+
+用户节点前的图标表示在哪一端操作：**显示器 = 电脑端，手机 = 微信小程序**。**淡黄虚线框是异常 / 补救分支**。token 过期后的补救循环没有画进图里，见「token 过期了怎么办」。
+
 ### 云端版
 
-```mermaid
-flowchart TD
-    A["clone 仓库"] --> B["打开腾讯文档连接器"]
-    B --> C["WorkBuddy 建智能文档<br/>create_smartcanvas_by_mdx"]
-    C --> D["config.json 填入 doc_id"]
-    D --> E["python sync_cloud_doc.py<br/>渲染模板 → base64 → 写文档 → 读回校验"]
-    E --> F{"status"}
-    F -->|"updated"| G["在微信小程序建云端定时任务（表单创建）<br/>勾选腾讯文档连接器<br/>提示词用 cloud_task_prompt.md"]
-    F -->|"not_updated"| H["重新登录 WorkBuddy"]
-    H --> E
-    G --> I["手动测试运行一次"]
-    I --> J["每天 00:00 自动领取<br/>电脑关机也照常运行"]
-    J --> K{"token 过期"}
-    K -->|"是"| L["重新登录 + 再跑 sync_cloud_doc.py<br/>任务提示词和频率都不用动"]
-    L --> J
-    K -->|"否"| J
-```
+<img src="docs/flow-cloud.svg" width="700" alt="云端版部署流程：左列是用户步骤，右列是 Agent 步骤">
+
+云端版用户要动手的有四处：clone 仓库并提供提示词、打开腾讯文档连接器、在小程序里建任务并粘贴提示词、`status=not_updated` 时重新登录。其余全是 Agent 完成。
+
+`status=not_updated` 说明凭据没刷新（token 过期或换了账号）。重新登录后回到「发布脚本到文档」再跑一次 `sync_cloud_doc.py` 就行，任务里的提示词和频率都不用动。
 
 ### 本地版
 
-```mermaid
-flowchart TD
-    A["clone 仓库"] --> B["python checkin.py 手动跑一次"]
-    B --> C{"status"}
-    C -->|"skipped / success"| D["WorkBuddy 建本地定时任务<br/>每天 00:01，运行目录设为仓库目录"]
-    C -->|"error"| E["按错误信息排查"]
-    E --> B
-    D --> F["手动触发一次确认输出"]
-    F --> G["启用任务"]
-    G --> H["每天自动领取<br/>需客户端运行 + 电脑开机"]
-    H --> I{"token 过期"}
-    I -->|"是"| J["重新登录 WorkBuddy"]
-    J --> H
-    I -->|"否"| H
-```
+<img src="docs/flow-local.svg" width="700" alt="本地版部署流程：左列是用户步骤，右列是 Agent 步骤">
+
+本地版用户基本只做两件事：clone 仓库并提供提示词、`status=error` 时按错误信息排查。跑脚本、建任务、启用全由 Agent 完成；`status=error` 时 Agent 停下来把错误原样交给你，排查完再让它试跑一次。token 过期重新登录即可，凭据文件会自己刷新。
 
 ## 你需要准备什么
 
@@ -238,17 +218,17 @@ python checkin.py
 
 两个版本的字段不完全一样：
 
-| 字段 | 何时出现 | 含义 |
-| --- | --- | --- |
-| `delta` | success / suspect | 本次积分变化 |
-| `before` / `after` | success / suspect | 领取前后的积分总额 |
-| `total_credits` | skipped | 当前积分总额 |
-| `streak_days` | skipped；本地版的 success | 连续签到天数 |
-| `stage` | error，**仅云端版** | 失败阶段：`status` / `claim` / `verify` |
-| `token_days_left` | 云端版每次输出 | token 剩余天数 |
-| `warning` | 云端版 | `TOKEN_EXPIRING` / `TOKEN_EXPIRED` |
-| `message` | 本地版每次输出 | 人类可读的说明 |
-| `attempts` | 本地版部分输出 | 接口实际尝试次数 |
+| 字段                 | 何时出现                 | 含义                                 |
+| ------------------ | -------------------- | ---------------------------------- |
+| `delta`            | success / suspect    | 本次积分变化                             |
+| `before` / `after` | success / suspect    | 领取前后的积分总额                          |
+| `total_credits`    | skipped              | 当前积分总额                             |
+| `streak_days`      | skipped；本地版的 success | 连续签到天数                             |
+| `stage`            | error，**仅云端版**       | 失败阶段：`status` / `claim` / `verify` |
+| `token_days_left`  | 云端版每次输出              | token 剩余天数                         |
+| `warning`          | 云端版                  | `TOKEN_EXPIRING` / `TOKEN_EXPIRED` |
+| `message`          | 本地版每次输出              | 人类可读的说明                            |
+| `attempts`         | 本地版部分输出              | 接口实际尝试次数                           |
 
 ## token 过期了怎么办
 
@@ -263,6 +243,19 @@ python checkin.py
 本地版不用管：重新登录 WorkBuddy 后凭据文件就刷新了。
 
 ## 工作原理
+
+### 整体架构
+
+<img src="docs/architecture.svg" width="700" alt="整体架构图：电脑端 WorkBuddy、腾讯文档、云端 WorkBuddy 三者之间的两条链路">
+
+**实线和虚线是两条不同的路**，这是整个设计的关键：
+
+- **实线（脚本 + Token）**：电脑端 → 腾讯文档 → 云端。云端沙箱没有 WorkBuddy 登录身份，必须靠一份私有文档把凭据搬到它够得着的地方。脚本经 base64 编码后整段写入，绕开腾讯 WAF。
+- **虚线（提示词）**：电脑端 → 云端，直接给。提示词是一段必须逐字保真的指令，不编码、不中转，就是一次粘贴。
+
+两条路分开，才有了「换 token 不用动任务」的好处：token 过期时只需重跑 `sync_cloud_doc.py` 覆盖文档里的脚本，云端任务的提示词和频率一个字都不用改。反过来，提示词和频率是任务的固有配置，脚本只是它每天去取的内容。
+
+### 接口
 
 签到靠两个接口，都是 POST，body 为 `{}`：
 
@@ -296,6 +289,8 @@ python checkin.py
 | `prompts/cloud_task_prompt.md` | 云端定时任务用的提示词 |
 | `prompts/local_task_prompt.md` | 本地定时任务用的提示词 |
 | `prompts/update_token_prompt.md` | 手动换 token 任务用的提示词 |
+| `docs/architecture.svg` | 整体架构图，「工作原理」章节引用 |
+| `docs/flow-cloud.svg` / `docs/flow-local.svg` | 两张部署流程图，「部署流程」章节引用 |
 
 ## 常见问题
 
