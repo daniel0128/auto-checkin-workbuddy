@@ -1,0 +1,7 @@
+config.json
+state.json
+logs/
+__pycache__/
+*.pyc
+.workbuddy/
+
